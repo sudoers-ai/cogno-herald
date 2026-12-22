@@ -1,9 +1,5 @@
 # Changelog
 
-## 0.1.1 — 2026-11-06 — release to PyPI of the changes below
-
-Publishes every «Unreleased» entry below, merged since 0.1.0. No change of its own.
-
 ## 0.1.3 — 2026-11-25
 
 - **The SMTP sender caps the TCP connect and tries IPv4 first, then falls back to the default
@@ -124,6 +120,10 @@ Publishes every «Unreleased» entry below, merged since 0.1.0. No change of its
   entry). `build_ics_event(..., sequence=0)` and `build_ics_cancel(..., sequence=1)` render the
   RFC 5545 revision number the caller passes. The defaults are the values that used to be
   hard-coded, so a caller that passes nothing is unchanged.
+
+## 0.1.1 — 2026-11-06 — release to PyPI of the changes below
+
+Publishes every «Unreleased» entry below, merged since 0.1.0. No change of its own.
 
 ## 0.1.0 — 2026-07-25
 

@@ -1,9 +1,5 @@
 # Changelog
 
-## 0.1.1 — 2026-11-06 — release to PyPI of the changes below
-
-Publishes every «Unreleased» entry below, merged since 0.1.0. No change of its own.
-
 ## 0.1.3 — 2026-11-25
 
 - **The SMTP sender caps the TCP connect and tries IPv4 first, then falls back to the default
@@ -53,6 +49,8 @@ Publishes every «Unreleased» entry below, merged since 0.1.0. No change of its
   - Content lines are folded to 75 octets (§3.1), on a character boundary so a multi-byte
     UTF-8 codepoint is never split; an unfolding parser reconstructs the value.
   - Short, well-formed invites are byte-for-byte unchanged.
+
+## 0.1.1 — 2026-11-06
 
 - **No log line carries an e-mail address, nor the text of an exception.**
   - Before, every OTP line about a code logged the address it was for (`email=`): `sent`,

@@ -9,7 +9,18 @@
   reads the class of the socket's own error, and the line is the same
   (`error=ConnectionRefusedError`). `tests/unit/test_no_address_in_logs.py` parses every log call and
   every `raise` of the package and refuses one that reads a caught exception for more than its class.
-  `SendResult["error"]` is unchanged: it is the caller's, and it can quote a recipient.
+  The test follows an exception into a helper that logs its argument, and knows a logger by its other
+  names.
+- **`SendResult["error"]` must never be logged, shown or given to a model, and the documentation now
+  says so.** It is the exception's text: a server that echoes the login it refuses puts the SMTP user
+  name and password in it. The field is unchanged, for code that reads it.
+
+### Added
+
+- **`SendResult["error_class"]`**, beside `error` on every failed send: the exception's class name and
+  the code of the SMTP reply (`SMTPAuthenticationError code=535`), or `no_valid_recipients`. A failed
+  connect is named by the socket's own error (`ConnectionRefusedError`). A test that compares the whole
+  result of a failed send with `==` sees one key more.
 
 ## 0.1.3 — 2026-11-25
 

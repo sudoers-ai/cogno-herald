@@ -26,12 +26,13 @@ class, whatever its text would have been.
 from __future__ import annotations
 
 import ast
+import base64
 import logging
 import re
 import smtplib
 import textwrap
 from pathlib import Path
-from typing import Awaitable, Callable
+from typing import Awaitable, Callable, Iterator
 
 import pytest
 
@@ -41,6 +42,7 @@ from cogno_herald.smtp import send_email_with_ics, send_html_email, send_plain_e
 
 SENTINEL = "qorvane.tilmerk@sentinel-zq7.example"
 LOCAL, DOMAIN = SENTINEL.split("@")
+PASSWORD = "mq4-hollin-77"
 
 CONFIG = {"host": "relay.example.test", "port": 587, "user": "u", "password": "p",
           "from_email": "from@relay.example.test", "from_name": "Cogno", "use_tls": True}
@@ -290,9 +292,15 @@ def test_the_check_sees_a_planted_address(caplog):
 _LEVELS = {"debug", "info", "warning", "warn", "error", "exception", "critical", "fatal", "log"}
 
 
-def _source_log_calls() -> set[tuple[str, str, str]]:
-    """(logger, enclosing function, event) of every ``logger.<level>(...)`` call in the package."""
+def _sources() -> "dict[str, str]":
+    return {path.stem: path.read_text(encoding="utf-8") for path in sorted(PKG.glob("*.py"))}
+
+
+def _source_log_calls(sources: "dict[str, str]") -> set[tuple[str, str, str]]:
+    """(logger, enclosing function, event) of every log call in the package, whatever name the logger
+    or its method goes by, and wherever in the call the message is (``msg=`` is one)."""
     found: set[tuple[str, str, str]] = set()
+    writers = _Package(list(sources.values())).writers
 
     class V(ast.NodeVisitor):
         def __init__(self, mod: str):
@@ -306,38 +314,61 @@ def _source_log_calls() -> set[tuple[str, str, str]]:
         visit_FunctionDef = visit_AsyncFunctionDef = _fn
 
         def visit_Call(self, node):
-            f = node.func
-            if (isinstance(f, ast.Attribute) and f.attr in _LEVELS
-                    and isinstance(f.value, ast.Name) and f.value.id == "logger"):
-                first = node.args[0] if node.args else None
-                text = first.value if isinstance(first, ast.Constant) else ""
-                m = _EVENT.search(text if isinstance(text, str) else "")
+            given = [*node.args, *(k.value for k in node.keywords)]
+            if given and any(_writes(f, writers) for f in [node.func, *node.args]):
+                texts = [a.value for a in given if isinstance(a, ast.Constant) and isinstance(a.value, str)]
+                events = [m.group(1) for m in map(_EVENT.search, texts) if m]
                 found.add((self.mod, self.stack[-1] if self.stack else "<module>",
-                           m.group(1) if m else "<no event>"))
+                           events[0] if events else "<no event>"))
             self.generic_visit(node)
 
-    for path in sorted(PKG.glob("*.py")):
-        V(f"cogno_herald.{path.stem}").visit(ast.parse(path.read_text(encoding="utf-8")))
+    for stem, source in sources.items():
+        V(f"cogno_herald.{stem}").visit(ast.parse(source))
     return found
 
 
 def test_every_log_call_is_driven():
-    calls = _source_log_calls()
+    calls = _source_log_calls(_sources())
     assert len(calls) >= 14, f"the source reader found only {len(calls)} log calls"
     driven = {want for _, want in DRIVERS.values()}
     assert calls - driven == set(), "a log call no sentinel case drives"
     assert driven - calls == set(), "a driver for a log call the source no longer has"
 
 
+@pytest.mark.parametrize("line", [
+    'logger.info("event=sent")',
+    'logger.info(msg="event=sent")',
+    'logger.log(20, "event=sent")',
+    'log.info("event=sent")',
+    'self._log.info("event=sent")',
+    'say("event=sent")',
+    'getattr(logger, level)("event=sent")',
+    'loop.call_soon(logger.info, "event=sent")',
+])
+def test_the_source_reader_finds_a_log_call_by_any_name(line):
+    """Control: a line written through another name must not arrive without its sentinel case."""
+    source = f"say = logger.info\ndef send(self):\n    {line}"
+    assert _source_log_calls({"smtp": source}) == {("cogno_herald.smtp", "send", "sent")}
+    assert _source_log_calls({"smtp": source.replace('"event=sent"', "text")}) == {
+        ("cogno_herald.smtp", "send", "<no event>")}
+
+
 # ── nor the text of ANY exception: what each line and each raise reads, from the source ──────
 
-#: What may be read of a caught exception: its class, and a test on it.
-_SAFE_CALLS = {"type", "isinstance"}
+#: What may be read of a caught exception: its class, a test on it, and how many there are.
+_SAFE_CALLS = {"type", "isinstance", "len"}
 #: Parameters that hold an exception by name, when no annotation says so.
 _EXCEPTION_PARAMETERS = {"exc", "err", "error", "exception"}
 _Function = (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)
 _Binding = (ast.Assign, ast.AnnAssign, ast.AugAssign, ast.NamedExpr, ast.For, ast.AsyncFor,
             ast.comprehension)
+#: What `traceback` prints by itself: the text of the exception being handled.
+_PRINTERS = {"print_exc", "print_exception", "print_last"}
+_METHODS = _LEVELS | _PRINTERS
+#: What writes with no logger at all.
+_BARE = {"print", *(f"{at}{name}.write" for at in ("", "sys.") for name in ("stderr", "stdout"))}
+#: Methods that put what they are given inside the object they are called on.
+_KEEPERS = {"append", "appendleft", "add", "extend", "insert", "update", "setdefault"}
 
 
 def _called(node: ast.AST) -> str:
@@ -346,102 +377,247 @@ def _called(node: ast.AST) -> str:
     return func.attr if isinstance(func, ast.Attribute) else getattr(func, "id", "")
 
 
+def _said(node: ast.AST) -> str:
+    """A name as the source writes it, ``self.last`` whole; nothing for any other expression."""
+    return node.id if isinstance(node, ast.Name) else (
+        ast.unparse(node) if isinstance(node, ast.Attribute) else "")
+
+
 def _reads(node: ast.AST, tainted: "set[str]") -> bool:
     """Does ``node`` read a caught exception for more than its class?"""
     if isinstance(node, ast.Call):
         if isinstance(node.func, ast.Name) and node.func.id in _SAFE_CALLS:
             return False
         name = _called(node)
-        if name in ("format_exc", "exc_info") or (name == "exception" and not node.args):
+        if name in ("format_exc", "exc_info") or (
+                name == "exception" and not node.args and not node.keywords):
             return True                       # traceback.format_exc(), sys.exc_info(), task.exception()
-    if isinstance(node, (ast.Name, ast.Attribute)) and ast.unparse(node) in tainted:
+        if any(k.arg == "return_exceptions" and not _is_off(k.value) for k in node.keywords):
+            return True                       # asyncio.gather: some of what it returns is exceptions
+    if _said(node) in tainted:
         return True
     return any(_reads(child, tainted) for child in ast.iter_child_nodes(node))
+
+
+def _is_off(node: ast.AST) -> bool:
+    """A literal ``False``, ``None`` or ``0``: a switch the source leaves off."""
+    return isinstance(node, ast.Constant) and not node.value
 
 
 def _bound(target: "ast.AST | None") -> "set[str]":
     """The names an assignment to ``target`` writes: ``self.last`` is one, ``self`` is not."""
     if isinstance(target, (ast.Name, ast.Attribute)):
-        return {ast.unparse(target)}
+        return {_said(target)}
     if isinstance(target, (ast.Tuple, ast.List)):
         return set().union(*(_bound(t) for t in target.elts))
     return _bound(getattr(target, "value", None)) if target is not None else set()
 
 
-def _tainted(scope: "list[ast.AST]") -> "set[str]":
-    """The names of ``scope`` that hold an exception, or something made out of one."""
-    nodes = [node for top in scope for node in ast.walk(top)]
-    found = {n.name for n in nodes if isinstance(n, ast.ExceptHandler) and n.name}
-    for node in nodes:
-        if isinstance(node, _Function):
-            for arg in [*node.args.posonlyargs, *node.args.args, *node.args.kwonlyargs]:
-                said = ast.unparse(arg.annotation) if arg.annotation else ""
-                if arg.arg in _EXCEPTION_PARAMETERS or "Exception" in said or "Error" in said:
-                    found.add(arg.arg)
-    while True:                               # an assignment carries it on, so read until it settles
+def _targets(node: ast.AST) -> "set[str]":
+    targets = getattr(node, "targets", None) or [getattr(node, "target", None)]
+    return set().union(*(_bound(t) for t in targets))
+
+
+def _arguments(function: ast.AST) -> "list[ast.arg]":
+    args = function.args                                        # type: ignore[attr-defined]
+    return [*args.posonlyargs, *args.args, *args.kwonlyargs,
+            *(a for a in (args.vararg, args.kwarg) if a is not None)]
+
+
+def _spread(nodes: "list[ast.AST]", found: "set[str]") -> "set[str]":
+    """``found`` and every name made out of it: an assignment, or a container's method, carries it."""
+    found = set(found)
+    while True:                               # one may feed the next, so read until it settles
         before = len(found)
         for node in nodes:
             if isinstance(node, _Binding):
                 value = getattr(node, "iter", None) or getattr(node, "value", None)
                 if value is not None and _reads(value, found):
-                    targets = getattr(node, "targets", None) or [getattr(node, "target", None)]
-                    found |= set().union(*(_bound(t) for t in targets))
+                    found |= _targets(node)
+            elif (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                    and node.func.attr in _KEEPERS
+                    and any(_reads(a, found) for a in [*node.args, *node.keywords])):
+                found |= _bound(node.func.value)
         if len(found) == before:
             return found
 
 
-def _is_sink(node: ast.AST) -> bool:
-    """A log call, a ``print`` or a ``warnings.warn``, or the building of an error to raise."""
-    if not isinstance(node, ast.Call):
-        return False
-    name = _called(node)
-    if name == "with_traceback":
-        return False                          # the same exception, going on
-    if isinstance(node.func, ast.Attribute) and name in _LEVELS and node.args:
-        return True
-    return name == "print" or name.endswith(("Error", "Exception"))
+def _tainted(nodes: "list[ast.AST]") -> "set[str]":
+    """The names of ``nodes`` that hold an exception, or something made out of one."""
+    found = {n.name for n in nodes if isinstance(n, ast.ExceptHandler) and n.name}
+    for node in nodes:
+        if isinstance(node, _Function):
+            for arg in _arguments(node):
+                said = ast.unparse(arg.annotation) if arg.annotation else ""
+                if arg.arg in _EXCEPTION_PARAMETERS or "Exception" in said or "Error" in said:
+                    found.add(arg.arg)
+    return _spread(nodes, found)
+
+
+def _writes(func: ast.AST, writers: "set[str]", methods: "set[str]" = _METHODS) -> bool:
+    """Is ``func`` something that writes what it is called with: one of ``methods``, of any object, or
+    one of the names in ``writers``?"""
+    if isinstance(func, ast.IfExp):
+        return any(_writes(way, writers, methods) for way in (func.body, func.orelse))
+    if isinstance(func, ast.Call) and func.args:                # getattr(log, "warning")(...)
+        if _called(func) == "getattr" and len(func.args) > 1:
+            name = func.args[1]
+            return (name.value in methods if isinstance(name, ast.Constant)
+                    else "log" in methods and "log" in ast.unparse(func.args[0]).lower())
+        return _called(func) == "partial" and _writes(func.args[0], writers, methods)
+    return _said(func) in writers or (isinstance(func, ast.Attribute) and func.attr in methods)
+
+
+def _writers(nodes: "list[ast.AST]", found: "set[str]", methods: "set[str]" = _METHODS) -> "set[str]":
+    """``found``, and every other name the source gives to one of ``methods`` or of ``found``:
+    ``say = log.warning``, ``from traceback import print_exc as show``, a parameter's default."""
+    found = set(found)
+    for node in nodes:
+        if isinstance(node, ast.ImportFrom) and node.module in ("logging", "traceback", "warnings"):
+            found |= {a.asname or a.name for a in node.names if a.name in methods}
+    while True:
+        before = len(found)
+        for node in nodes:
+            if isinstance(node, (ast.Assign, ast.AnnAssign, ast.NamedExpr)):
+                if node.value is not None and _writes(node.value, found, methods):
+                    found |= _targets(node)
+            elif isinstance(node, _Function):
+                positional = [*node.args.posonlyargs, *node.args.args]
+                defaults = [*zip(reversed(positional), reversed(node.args.defaults)),
+                            *zip(node.args.kwonlyargs, node.args.kw_defaults)]
+                found |= {a.arg for a, d in defaults if d is not None and _writes(d, found, methods)}
+            elif isinstance(node, ast.ClassDef):                # a class's own name is read through it
+                said = set().union(*(_targets(n) for n in node.body
+                                     if isinstance(n, (ast.Assign, ast.AnnAssign))))
+                found |= {f"{holder}.{name}" for name in said & found
+                          for holder in ("self", "cls", node.name)}
+        if len(found) == before:
+            return found
+
+
+class _Package:
+    """What the modules of one package say together: which names write, and which functions write (or
+    raise) an argument they are given, directly or by handing it to another one."""
+
+    def __init__(self, sources: "list[str]") -> None:
+        self.trees = [ast.parse(source) for source in sources]
+        nodes = [node for tree in self.trees for node in ast.walk(tree)]
+        self.writers = _writers(nodes, _BARE | _PRINTERS)
+        self.printers = _writers(nodes, _PRINTERS, _PRINTERS)
+        self.helpers: "dict[str, list[tuple[ast.AST, set[str]]]]" = {}
+        for node in nodes:
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                self.helpers.setdefault(node.name, []).append((node, set()))
+            elif isinstance(node, ast.Assign) and isinstance(node.value, ast.Lambda):
+                for name in _targets(node):
+                    self.helpers.setdefault(name.rpartition(".")[2], []).append((node.value, set()))
+        bodies = [(function, written, list(ast.walk(function)))
+                  for same in self.helpers.values() for function, written in same]
+        spread = {(id(function), arg.arg): _spread(inside, {arg.arg})
+                  for function, _, inside in bodies for arg in _arguments(function)}
+        while True:                           # a helper may hand its argument to another helper
+            before = sum(len(written) for _, written, _ in bodies)
+            for function, written, inside in bodies:
+                raised = _raised(inside)
+                for arg in _arguments(function):
+                    if arg.arg not in written and any(
+                            self.carries(node, spread[id(function), arg.arg], raised)
+                            for node in inside if isinstance(node, ast.Call)):
+                        written.add(arg.arg)
+            if sum(len(written) for _, written, _ in bodies) == before:
+                break
+
+    def is_sink(self, node: ast.AST) -> bool:
+        """A call that writes a line (or is handed what will), or the building of an error."""
+        if not isinstance(node, ast.Call) or _called(node) == "with_traceback":
+            return False                      # with_traceback: the same exception, going on
+        if _called(node).endswith(("Error", "Exception")):
+            return True
+        if _called(node) == "exception" and not node.args and not node.keywords:
+            return False                      # task.exception() reads one, and writes nothing
+        return any(_writes(f, self.writers) for f in [node.func, *node.args])
+
+    def carries(self, node: ast.Call, tainted: "set[str]", raised: "set[int]") -> bool:
+        """Does this call write, or put in an error, what ``tainted`` holds?"""
+        if (self.is_sink(node) or (id(node) in raised and _called(node) != "with_traceback")) \
+                and any(_reads(a, tainted) for a in [*node.args, *node.keywords]):
+            return True
+        return any(_reads(value, tainted) for function, written in self.helpers.get(_called(node), [])
+                   for name, value in _handed(node, function)
+                   if name in written or (name == "*" and written))
+
+    def offences(self, tree: ast.Module) -> "list[str]":
+        """``line: text`` of every call of ``tree`` that carries an exception's text."""
+        functions = [n for n in ast.walk(tree) if isinstance(n, _Function)]
+        outside = [n for n in tree.body if not isinstance(n, (*_Function, ast.ClassDef))]
+        out: "dict[int, str]" = {}
+        for scope in [*([f] for f in functions), outside]:
+            nodes = [node for top in scope for node in ast.walk(top)]
+            names, raised = _tainted(nodes), _raised(nodes)
+            for node in nodes:
+                if isinstance(node, ast.Call) and (
+                        self._traced(node) or self.carries(node, names, raised)):
+                    out[node.lineno] = f"{node.lineno}: {' '.join(ast.unparse(node).split())}"
+        return [out[line] for line in sorted(out)]
+
+    def _traced(self, node: ast.Call) -> bool:
+        """A line that has the traceback written after it, whatever its arguments are."""
+        return self.is_sink(node) and (
+            _called(node) == "exception"
+            or any(_writes(f, self.printers, _PRINTERS) for f in [node.func, *node.args])
+            or any(k.arg in ("exc_info", "stack_info") and not _is_off(k.value)
+                   for k in node.keywords))
+
+
+def _raised(nodes: "list[ast.AST]") -> "set[int]":
+    return {id(n.exc) for n in nodes if isinstance(n, ast.Raise)}
+
+
+def _handed(call: ast.Call, function: ast.AST) -> "Iterator[tuple[str, ast.AST]]":
+    """``(parameter, expression)`` of a call to ``function``; ``*`` where the source does not say."""
+    args = function.args                                        # type: ignore[attr-defined]
+    names = [a.arg for a in [*args.posonlyargs, *args.args]]
+    if names[:1] in (["self"], ["cls"]):
+        names = names[1:]
+    rest = args.vararg.arg if args.vararg else "*"
+    starred = False
+    for at, value in enumerate(call.args):
+        starred = starred or isinstance(value, ast.Starred)
+        yield ("*" if starred else names[at] if at < len(names) else rest), value
+    known = {a.arg for a in [*args.args, *args.kwonlyargs]}
+    for keyword in call.keywords:
+        other = args.kwarg.arg if args.kwarg else "*"
+        yield (keyword.arg if keyword.arg in known else other) or "*", keyword.value
 
 
 def _offences(source: str) -> "list[str]":
-    """``line: text`` of every sink of ``source`` that carries an exception's text."""
-    tree = ast.parse(source)
-    functions = [n for n in ast.walk(tree) if isinstance(n, _Function)]
-    outside = [n for n in tree.body if not isinstance(n, (*_Function, ast.ClassDef))]
-    out: "dict[int, str]" = {}
-    for scope in [*([f] for f in functions), outside]:
-        names = _tainted(scope)
-        nodes = [node for top in scope for node in ast.walk(top)]
-        raised = {id(n.exc) for n in nodes if isinstance(n, ast.Raise)}
-        for node in nodes:
-            if not (_is_sink(node) or (id(node) in raised and isinstance(node, ast.Call)
-                                       and _called(node) != "with_traceback")):
-                continue
-            assert isinstance(node, ast.Call)
-            traced = _called(node) == "exception" or any(
-                k.arg in ("exc_info", "stack_info")
-                and not (isinstance(k.value, ast.Constant) and not k.value.value)
-                for k in node.keywords)
-            if traced or any(_reads(a, names) for a in [*node.args, *node.keywords]):
-                out[node.lineno] = f"{node.lineno}: {' '.join(ast.unparse(node).split())}"
-    return [out[line] for line in sorted(out)]
+    """The offences of one module that is a package of its own."""
+    package = _Package([source])
+    return package.offences(package.trees[0])
 
 
 def _modules() -> "list[Path]":
     return sorted(PKG.rglob("*.py"))
 
 
+def _package() -> _Package:
+    return _Package([path.read_text(encoding="utf-8") for path in _modules()])
+
+
 def test_no_module_writes_an_exceptions_text():
     """No allow-list: a line that would need one is a line to write differently. ``SendResult`` is
     neither a line nor a raise: its ``error`` is the caller's, and `LOGGING.md` says what it holds."""
-    found = [f"{path.relative_to(PKG)}:{line}" for path in _modules()
-             for line in _offences(path.read_text(encoding="utf-8"))]
+    package = _package()
+    found = [f"{path.relative_to(PKG)}:{line}" for path, tree in zip(_modules(), package.trees)
+             for line in package.offences(tree)]
     assert found == [], "name the exception's class (type(exc).__name__), never its text"
 
 
 def test_the_reader_reads_the_package():
     """Control: a reader that found no module, or no log call, would pass over anything."""
-    nodes = [n for path in _modules() for n in ast.walk(ast.parse(path.read_text(encoding="utf-8")))]
-    assert sum(_is_sink(n) for n in nodes) >= 14
+    package = _package()
+    nodes = [node for tree in package.trees for node in ast.walk(tree)]
+    assert sum(package.is_sink(n) for n in nodes) >= 14
     assert sum(isinstance(n, ast.ExceptHandler) and bool(n.name) for n in nodes) >= 4
 
 
@@ -462,6 +638,19 @@ def test_the_reader_reads_the_package():
     'raise ValueError(f"refused: {exc}")',
     'raise Refused("refused", exc) from exc',
     'failure = ValueError(str(exc)); raise failure',
+    'log.warning(msg="event=x error=%s" % exc)',
+    'log.log(level=30, msg=str(exc))',
+    'traceback.print_exc()',
+    'traceback.print_exception(exc, file=out)',
+    'sys.stderr.write(str(exc))',
+    'say = log.warning; say("event=x error=%s", exc)',
+    'say = log.warning if loud else log.info; say("event=x error=%s", exc)',
+    'note = log; note.warning("event=x error=%s", exc)',
+    'getattr(log, "warning")("event=x error=%s", exc)',
+    'getattr(self._log, level)("event=x error=%s", exc)',
+    'partial(log.warning, "event=x error=%s")(exc)',
+    'loop.call_soon(log.warning, "event=x error=%s", exc)',
+    'failed.append(exc); log.warning("event=x failed=%s", failed)',
 ])
 def test_the_reader_sees_a_planted_line(line):
     source = "try:\n    work()\nexcept Exception as exc:\n" + textwrap.indent(
@@ -476,6 +665,70 @@ def test_the_reader_sees_an_exception_that_arrived_as_an_argument():
     assert _offences("def warn(log, exc):\n    log.info('event=x %s', exc)")
 
 
+@pytest.mark.parametrize("source", [
+    "from logging import warning as say",
+    "from warnings import warn as say",
+    "say = print",
+    "say = sys.stderr.write",
+    "class Worker:\n    say = log.warning",
+])
+def test_the_reader_knows_a_writer_by_its_other_names(source):
+    used = "self.say" if source.startswith("class") else "say"
+    body = f"def f(self):\n    try:\n        work()\n    except OSError as exc:\n        {used}(str(exc))"
+    assert len(_offences(f"{source}\n{body}")) == 1
+    assert _offences(f"{source}\n{body.replace('str(exc)', 'type(exc).__name__')}") == []
+
+
+def test_the_reader_knows_a_printer_and_a_default_by_their_other_names():
+    handler = "    try:\n        work()\n    except OSError as exc:\n        "
+    assert _offences(f"from traceback import print_exc as show\ndef f():\n{handler}show(file=out)")
+    assert _offences(f"def f():\n{handler}loop.call_soon(traceback.print_exc)")
+    assert _offences(f"def f(say=log.warning):\n{handler}say(exc)")
+
+
+#: A function that writes, or raises, what it is given. The last one hands it to another.
+HELPERS = {
+    "a line": "def note(text):\n    log.warning('event=x error=%s', text)",
+    "a line made first": "def note(text):\n    line = f'event=x error={text}'\n    log.warning(line)",
+    "a lambda": "note = lambda text: log.warning('event=x error=%s', text)",
+    "any number": "def note(*text):\n    log.warning('event=x error=%s', text)",
+    "by name": "def note(*, text):\n    log.warning(msg=text)",
+    "an error": "def note(text):\n    raise Refused(text)",
+    "two steps": "def note(text):\n    last(text)\ndef last(said):\n    print(said)",
+}
+
+
+@pytest.mark.parametrize("name", sorted(HELPERS))
+@pytest.mark.parametrize("handed", ["exc", "str(exc)", "*exc.args", "text=exc", "**{'text': exc}"])
+def test_the_reader_follows_an_exception_into_a_helper(name, handed):
+    """The helper reads no exception, and the call writes no line: the two together do."""
+    source = f"{HELPERS[name]}\ntry:\n    work()\nexcept Exception as exc:\n    note(HANDED)"
+    assert len(_offences(source.replace("HANDED", handed))) == 1
+    assert _offences(source.replace("HANDED", "type(exc).__name__")) == []
+
+
+def test_the_reader_follows_an_exception_into_a_method_and_leaves_a_clean_helper_alone():
+    called = ("    def run(self):\n        try:\n            work()\n        except OSError as exc:\n"
+              "            self.note({}, exc)\n")
+    writes = "class W:\n    def note(self, what, failure):\n        log.info('event=x %s', what)\n"
+    assert len(_offences((writes + called).format("exc"))) == 1
+    assert _offences((writes + called).format("'work'")) == []       # `failure` is not written
+
+
+@pytest.mark.parametrize("line, seen", [
+    ('for r in results: log.warning("event=x error=%s", r)', 1),
+    ('log.warning("event=x results=%s", results)', 1),
+    ('log.warning("event=x errors=%s", [str(r) for r in results if isinstance(r, Exception)])', 1),
+    ('for r in results: log.warning("event=x error=%s", type(r).__name__)', 0),
+    ('log.info("event=x done=%d", len(results))', 0),
+])
+def test_the_reader_sees_the_exceptions_that_gather_returns(line, seen):
+    source = ("async def f(jobs):\n    results = await asyncio.gather(*jobs, return_exceptions={})\n"
+              f"    {line}")
+    assert len(_offences(source.format("True"))) == seen
+    assert _offences(source.format("False")) == [], "without the switch, gather raises"
+
+
 @pytest.mark.parametrize("line", [
     'log.warning("event=x error=%s", type(exc).__name__)',
     'log.warning("event=x error=%s", type(exc.__cause__ or exc).__name__)',
@@ -485,6 +738,12 @@ def test_the_reader_sees_an_exception_that_arrived_as_an_argument():
     'raise Refused(type(exc).__name__) from exc',
     'raise exc.with_traceback(None)',
     'self.last = exc; raise Refused(f"after {self.tries} tries")',
+    'task.exception()',
+    'log.warning(msg="event=x error=" + type(exc).__name__)',
+    'say = log.warning; say("event=x error=%s", type(exc).__name__)',
+    'say = log.warning; say(msg="event=x")',
+    'sys.stderr.write("event=x")',
+    'note(exc)',
     'raise',
 ])
 def test_the_reader_leaves_a_clean_line_alone(line):
@@ -507,6 +766,56 @@ async def test_a_failed_connect_is_named_by_the_class_of_the_sockets_error(monke
         "stage=email event=smtp_ipv4_connect_failed error=ConnectionRefusedError",
         "stage=email event=send_failed kind=plain error=_ConnectFailed"]
     assert _leaks(caplog.records) == []
+
+
+@pytest.mark.parametrize("send", [
+    lambda: send_plain_email(CONFIG, [SENTINEL], "S", "body"),
+    lambda: send_html_email(CONFIG, [SENTINEL], "S", "body", "<p>body</p>"),
+    lambda: send_email_with_ics(CONFIG, [SENTINEL], "S", "body", ICS),
+], ids=["plain", "html", "ics"])
+async def test_a_server_that_echoes_the_login_reaches_error_and_nothing_else(send, monkeypatch, caplog):
+    """`error` is what the documentation says it is: the server's text, with the login in it."""
+    login = base64.b64encode(f"\0{SENTINEL}\0{PASSWORD}".encode()).decode()
+
+    class Echoes(FakeSMTP):
+        def login(self, user, password):
+            raise smtplib.SMTPAuthenticationError(535, f"5.7.8 refused: AUTH PLAIN {login}".encode())
+
+    monkeypatch.setattr(smtp, "_SMTP", Echoes)
+    with caplog.at_level(logging.DEBUG, logger="cogno_herald.smtp"):
+        result = await send()
+    assert login in result["error"]
+    assert result["error_class"] == "SMTPAuthenticationError code=535"
+    assert caplog.records and not any(login in repr(vars(r)) for r in caplog.records)
+    assert _leaks(caplog.records) == []
+
+
+@pytest.mark.parametrize("failure, said", [
+    (smtplib.SMTPRecipientsRefused({SENTINEL: (550, SENTINEL.encode())}), "SMTPRecipientsRefused"),
+    (smtplib.SMTPDataError(554, SENTINEL.encode()), "SMTPDataError code=554"),
+    (smtplib.SMTPConnectError(-1, SENTINEL), "SMTPConnectError"),       # not a reply: no code to say
+    (smtplib.SMTPDataError(SENTINEL, SENTINEL), "SMTPDataError"),       # type: ignore[arg-type]
+    (TimeoutError(SENTINEL), "TimeoutError"),
+])
+async def test_error_class_is_the_class_and_the_code_and_never_a_text(failure, said, monkeypatch):
+    def refuse(*args, **kwargs):
+        raise failure
+
+    monkeypatch.setattr(smtp, "_SMTP", refuse)
+    result = await send_plain_email(CONFIG, [SENTINEL], "S", "body")
+    assert result["error"] == str(failure) and result["error_class"] == said
+
+
+async def test_error_class_of_a_failed_connect_is_the_sockets_own(monkeypatch):
+    def refuse(address, timeout, source_address):
+        raise ConnectionRefusedError(111, f"refused for {SENTINEL}")
+
+    monkeypatch.setattr(smtp, "_SMTP", _REAL_SMTP)
+    monkeypatch.setattr(smtp.socket, "create_connection", refuse)
+    monkeypatch.setattr(smtp.socket, "getfqdn", lambda name="": "sender.example")
+    result = await send_plain_email(CONFIG, [SENTINEL], "S", "body")
+    assert result == {"sent": False, "error": "ConnectionRefusedError",
+                      "error_class": "ConnectionRefusedError"}
 
 
 async def test_a_failed_connect_never_prints_what_its_error_says(monkeypatch, caplog):

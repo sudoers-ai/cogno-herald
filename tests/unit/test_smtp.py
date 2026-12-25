@@ -94,7 +94,8 @@ async def test_plain_connection_skips_tls_when_disabled():
 
 async def test_send_filters_empty_recipients():
     result = await send_plain_email(CONFIG, ["", "   ", None], "Hi", "body")
-    assert result == {"sent": False, "error": "no_valid_recipients"}
+    assert result == {"sent": False, "error": "no_valid_recipients",
+                      "error_class": "no_valid_recipients"}
 
 
 async def test_send_with_ics_attaches_calendar_payload():

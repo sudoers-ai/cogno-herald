@@ -10,8 +10,9 @@ The real ``_SMTP`` runs here, over a relay in memory that stands where its socke
 from __future__ import annotations
 
 import logging
+import random
 import smtplib
-from collections import deque
+from collections import Counter, deque
 
 import pytest
 
@@ -133,6 +134,29 @@ async def test_a_refused_recipient_is_not_among_the_sent(relay, caplog):
     assert _lines(caplog) == ["event=sent recipients=1 kind=plain"]
 
 
+@pytest.mark.parametrize("answer", [b"200 ok\r\n", b"251 will forward\r\n", b"252 cannot verify\r\n",
+                                    b"299 ok\r\n"])
+async def test_every_2yz_answer_to_a_recipient_is_an_acceptance(answer, relay):
+    relay(rcpt=[answer, b"250 ok\r\n"])
+    assert await SENDS["plain"]([ANA, RUI]) == {"sent": True, "recipients": [ANA, RUI]}
+    relay(rcpt=[answer])
+    assert await SENDS["plain"]([ANA]) == {"sent": True, "recipients": [ANA]}
+
+
+@pytest.mark.parametrize("kind", SENDS)
+async def test_an_address_given_twice_is_written_to_once(kind, relay):
+    server = relay(rcpt=[b"250 ok\r\n", b"250 ok\r\n", b"550 no\r\n"])
+    assert await SENDS[kind]([RUI, ANA, f" {RUI} "]) == {"sent": True, "recipients": [RUI, ANA]}
+    assert server.heard.count("rcpt") == 2
+
+
+async def test_an_address_given_twice_and_refused_is_not_sent(relay):
+    server = relay(rcpt=[b"550 no\r\n"] * 2)
+    result = await SENDS["plain"]([ANA, ANA])
+    assert (result["sent"], result["error_class"]) == (False, "SMTPRecipientsRefused")
+    assert "data" not in server.heard
+
+
 # ── refused, or lost before the message was handed over: never sent, and safe to try again ────
 
 @pytest.mark.parametrize("closing", [{}, {"quit": RESET}, {"quit": HANGS_UP}],
@@ -153,6 +177,9 @@ async def test_a_refused_recipient_is_not_among_the_sent(relay, caplog):
     ({"rcpt": [HANGS_UP]}, "SMTPServerDisconnected"),
     ({"data": SILENT}, "SMTPServerDisconnected"),
     ({"deaf": ("data",)}, "SMTPServerDisconnected"),
+    # A 354 that answers a recipient asks for no message, and there was none when the connection fell.
+    ({"rcpt": [b"250 ok\r\n", b"354 go ahead\r\n"], "data": HANGS_UP}, "SMTPServerDisconnected"),
+    ({"rcpt": [b"250 ok\r\n", b"354 go ahead\r\n"], "deaf": ("data",)}, "SMTPServerDisconnected"),
 ])
 async def test_a_message_the_server_did_not_take_keeps_its_reason(answers, said, closing, relay, caplog):
     relay(**answers, **closing)
@@ -188,3 +215,72 @@ def test_a_session_that_had_an_answer_forgets_that_it_was_waiting_for_one(relay)
     server.answers["data"] = RESET
     with pytest.raises(smtplib.SMTPServerDisconnected):
         client.sendmail(ANA, [ANA], b"second")
+
+
+# ── the three words together, over dialogues nobody chose ─────────────────────────────────────
+
+OK, FORWARD, UNVERIFIED = b"250 ok\r\n", b"251 will forward\r\n", b"252 cannot verify\r\n"
+GO, LATER, NO, CLOSING = b"354 go\r\n", b"450 later\r\n", b"550 no\r\n", b"421 closing\r\n"
+BROKEN = [HANGS_UP, RESET, SILENT, TOO_LONG]
+AT_A_STEP = {
+    "mail": [OK] * 30 + [GO, NO, CLOSING, HANGS_UP],
+    "rcpt": [OK] * 9 + [FORWARD, UNVERIFIED, UNVERIFIED, GO, GO, LATER, NO, NO, CLOSING, HANGS_UP, RESET],
+    "data": [GO] * 16 + [OK, NO, CLOSING, *BROKEN],
+    "message": [OK] * 3 + [FORWARD, UNVERIFIED, LATER, NO, NO, CLOSING, GO, b"199 ok\r\n", b"hello\r\n", *BROKEN],
+    "rset": [OK, NO, HANGS_UP],
+    "quit": [b"221 bye\r\n", CLOSING, *BROKEN],
+}
+SENT_TO = [[ANA], [ANA, RUI], [ANA, ANA], [ANA, RUI, ANA], [f" {ANA}", RUI, ANA, RUI]]
+
+
+class Witness(Relay):
+    """A relay that keeps, for itself, whom it accepted and what it said to the message."""
+
+    def __init__(self, *args, **answers):
+        super().__init__(*args, **answers)
+        self.accepted: "list[str]" = []
+        self.message = "never handed over"
+
+    def sendall(self, data: bytes) -> None:
+        heard = len(self.heard)
+        try:
+            super().sendall(data)
+            said = "" if isinstance(self.reply, Exception) or self.reply == TOO_LONG else (
+                self.reply[:1].decode())
+        except BrokenPipeError:
+            said = ""
+            raise
+        finally:
+            if self.heard[heard] == "message":
+                self.message = {"2": "accepted", "4": "refused", "5": "refused"}.get(said, "unanswered")
+            elif self.heard[heard] == "rcpt" and said == "2":
+                address = data.decode().split("<")[1].split(">")[0]
+                self.accepted += [address] if address not in self.accepted else []
+
+
+def _dialogue(rng: random.Random) -> "tuple[list[str], tuple[str, ...], dict]":
+    answers = {step: rng.choice(said) for step, said in AT_A_STEP.items() if step != "rcpt"}
+    to = rng.choice(SENT_TO)
+    deaf = (rng.choice(["mail", "rcpt", "data", "message", "quit"]),) if rng.random() < 0.1 else ()
+    return to, deaf, {**answers, "rcpt": [rng.choice(AT_A_STEP["rcpt"]) for _ in to]}
+
+
+async def test_what_a_send_says_is_what_the_server_did(monkeypatch, relay):
+    """``sent`` exactly when the server accepted the message, ``recipients`` exactly the distinct addresses
+    it accepted, ``outcome_unknown`` exactly when the message was handed over (all of it or a part) and no
+    answer to it could be read. The server is the witness of all three."""
+    relay()                                          # the name of this machine, and the log level
+    rng, seen, wrong = random.Random(5321), Counter(), []
+    for _ in range(4000):
+        to, deaf, answers = _dialogue(rng)
+        server = Witness(deaf, **answers)
+        monkeypatch.setattr(smtp.socket, "create_connection", lambda *a, server=server: server)
+        result = await SENDS["plain"](to)
+        seen[server.message] += 1
+        if (result["sent"] is not (server.message == "accepted")
+                or result.get("recipients", []) != (server.accepted if result["sent"] else [])
+                or (result.get("error_class") == "outcome_unknown") is not (server.message == "unanswered")
+                or (server.message != "never handed over" and not server.accepted)):
+            wrong.append((to, deaf, answers, server.message, server.accepted, result))
+    assert not wrong, f"{len(wrong)} of {sum(seen.values())}, the first: {wrong[0]}"
+    assert min(seen[said] for said in ("never handed over", "accepted", "refused", "unanswered")) > 200, seen

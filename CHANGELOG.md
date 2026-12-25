@@ -17,6 +17,14 @@
 - Any 2yz answer to the message is an acceptance (RFC 5321 §4.2.1). Only 250 was.
 - `SendResult["recipients"]`, and the count of `event=sent`, no longer include a recipient that the
   server refused while it accepted the message for others.
+- Any 2yz answer to a recipient is an acceptance too. One answered 252 (the server cannot verify the
+  address, and takes the message for it) received the e-mail and was missing from `recipients`; when it
+  was the only one, nothing was sent.
+- **An address given twice is written to once**, in the `To` header too, and is once in `recipients`. When
+  the server refused one of the two, `recipients` left the address out although it had been accepted; when
+  it refused both, the message went on with no recipient at all, and could come back as `sent=True`.
+- `outcome_unknown` is said only of a message that was handed over. A server that answered 354 to a
+  recipient, and then dropped the connection, was reported with it before there was a message to lose.
 
 ### Security
 

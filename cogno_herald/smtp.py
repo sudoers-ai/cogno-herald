@@ -35,7 +35,7 @@ from email.message import Message
 from email.mime.base import MIMEBase
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
-from typing import Any, List, Optional
+from typing import Any, List, Optional, Sequence
 
 from cogno_herald.types import SendResult, SmtpConfig
 
@@ -82,7 +82,9 @@ def resolve_smtp_config(tenant_config: Optional[dict] = None) -> Optional[SmtpCo
 
 
 def _clean_recipients(to_list: List[str]) -> List[str]:
-    return [e.strip() for e in to_list if e and e.strip()]
+    """The addresses to write to, in the order given, each of them once. The server answers per
+    ``RCPT`` and ``smtplib`` keeps its refusals per address, so a repeated one could not be told apart."""
+    return list(dict.fromkeys(e.strip() for e in to_list if e and e.strip()))
 
 
 def _error_class(exc: BaseException) -> str:
@@ -264,6 +266,13 @@ class _SMTP(smtplib.SMTP):
         self._message_unanswered = code == 354
         return code, text
 
+    def rcpt(self, recip: str, options: "Sequence[str]" = ()) -> "tuple[int, bytes]":
+        """RCPT, where any 2yz is an acceptance (RFC 5321 §4.2.1): 252 says that the server cannot verify
+        the address and takes the message for it. It is returned as 250, because ``sendmail`` counts every
+        code other than 250 and 251 as a refusal."""
+        code, text = super().rcpt(recip, options)
+        return (250 if 200 <= code <= 299 else code), text
+
     def data(self, msg: Any) -> "tuple[int, bytes]":
         """DATA, and what the server did with the message, by the first digit of its answer (RFC 5321
         §4.2.1): 2yz took it, 4yz and 5yz did not.
@@ -272,7 +281,11 @@ class _SMTP(smtplib.SMTP):
         lost before the message was handed over. Only the second is safe to try again, so the first
         raises ``_OutcomeUnknown``; so does an answer that is none of the three. A 2yz other than 250
         is returned as 250, the only one ``sendmail`` takes for an acceptance.
+
+        Only a 354 that answers DATA asks for the message: one that answered an earlier command is
+        forgotten here.
         """
+        self._message_unanswered = False
         try:
             code, text = super().data(msg)
         except Exception as exc:

@@ -41,7 +41,8 @@ so your scheduler decides whether to retry.
 
 On `outcome_unknown`, ask a person, or resend only what is harmless to receive twice. When
 the server refuses some recipients and accepts the others, `sent` is `True` and `recipients`
-holds the accepted ones: compare it with the list you gave.
+holds the accepted ones: compare it with the list you gave. An address given twice is
+written to, and listed, once.
 
 A failed result says why in two fields, and only one of them may leave your code:
 

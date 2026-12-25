@@ -29,6 +29,7 @@ class SendResult(TypedDict, total=False):
 
     ``sent`` is true when the server accepted the message, whatever became of the connection afterwards.
     ``recipients`` names the ones it accepted it for: fewer than you gave when it refused some of them.
+    An address you gave twice is written to, and named, once.
 
     ``error`` is the exception's text, and the SERVER writes part of it: it can quote a recipient, and
     a server that echoes the login it refused puts the user name and the password in it (in base64,

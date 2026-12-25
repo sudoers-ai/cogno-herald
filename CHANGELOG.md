@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+### Security
+
+- **A line names a caught exception by reading its class, never by printing the exception.**
+  `event=smtp_ipv4_connect_failed` printed an exception object whose text was the class name; it now
+  reads the class of the socket's own error, and the line is the same
+  (`error=ConnectionRefusedError`). `tests/unit/test_no_address_in_logs.py` parses every log call and
+  every `raise` of the package and refuses one that reads a caught exception for more than its class.
+  `SendResult["error"]` is unchanged: it is the caller's, and it can quote a recipient.
+
 ## 0.1.3 — 2026-11-25
 
 - **The SMTP sender caps the TCP connect and tries IPv4 first, then falls back to the default

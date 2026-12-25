@@ -35,7 +35,8 @@ the caller's.
 `tests/unit/test_no_address_in_logs.py` holds it. It drives every log call of the package with a
 sentinel address, at DEBUG, and the sentinel must appear in no record: not in the rendered
 message, not in the arguments, not in an exception. The calls are read from the source, so a new
-line fails until a sentinel case drives it.
+line fails until a sentinel case drives it. The same file reads every log call and every `raise` of
+the package and refuses one that carries a caught exception's text, whatever that text holds.
 
 ## What gets logged
 - `cogno_herald.smtp` — INFO `event=sent`; WARNING `event=send_failed`. Both carry

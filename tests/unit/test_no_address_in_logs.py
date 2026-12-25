@@ -17,6 +17,10 @@ handler might serialise on its own. Three controls keep the absence honest:
 The list of drivers is not trusted either: :func:`test_every_log_call_is_driven` reads the log
 calls of the package from its source (module, function, event) and fails a call no driver
 reaches, so a new line arrives with its sentinel case or does not arrive.
+
+A driver only shows the text its fake raises. So the last section reads the source once more, and
+refuses a log call, or the building of an error, that reads a caught exception for more than its
+class, whatever its text would have been.
 """
 
 from __future__ import annotations
@@ -25,6 +29,7 @@ import ast
 import logging
 import re
 import smtplib
+import textwrap
 from pathlib import Path
 from typing import Awaitable, Callable
 
@@ -44,6 +49,7 @@ ICS = "BEGIN:VCALENDAR\r\nMETHOD:REQUEST\r\nEND:VCALENDAR\r\n"
 PKG = Path(cogno_herald.__file__).parent
 LOGGERS = ("cogno_herald.otp", "cogno_herald.smtp")
 _EVENT = re.compile(r"event=(\w+)")
+_REAL_SMTP = smtp._SMTP       # the fixture below swaps it for a fake in every test
 
 
 class _FakeSock:
@@ -281,7 +287,7 @@ def test_the_check_sees_a_planted_address(caplog):
 
 # ── the drivers cover every log call of the package, read from the source ────────────────────
 
-_LEVELS = {"debug", "info", "warning", "error", "exception", "critical"}
+_LEVELS = {"debug", "info", "warning", "warn", "error", "exception", "critical", "fatal", "log"}
 
 
 def _source_log_calls() -> set[tuple[str, str, str]]:
@@ -321,3 +327,199 @@ def test_every_log_call_is_driven():
     driven = {want for _, want in DRIVERS.values()}
     assert calls - driven == set(), "a log call no sentinel case drives"
     assert driven - calls == set(), "a driver for a log call the source no longer has"
+
+
+# ── nor the text of ANY exception: what each line and each raise reads, from the source ──────
+
+#: What may be read of a caught exception: its class, and a test on it.
+_SAFE_CALLS = {"type", "isinstance"}
+#: Parameters that hold an exception by name, when no annotation says so.
+_EXCEPTION_PARAMETERS = {"exc", "err", "error", "exception"}
+_Function = (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)
+_Binding = (ast.Assign, ast.AnnAssign, ast.AugAssign, ast.NamedExpr, ast.For, ast.AsyncFor,
+            ast.comprehension)
+
+
+def _called(node: ast.AST) -> str:
+    """The last name of what a call calls: ``warning`` for ``log.warning(...)``."""
+    func = getattr(node, "func", None)
+    return func.attr if isinstance(func, ast.Attribute) else getattr(func, "id", "")
+
+
+def _reads(node: ast.AST, tainted: "set[str]") -> bool:
+    """Does ``node`` read a caught exception for more than its class?"""
+    if isinstance(node, ast.Call):
+        if isinstance(node.func, ast.Name) and node.func.id in _SAFE_CALLS:
+            return False
+        name = _called(node)
+        if name in ("format_exc", "exc_info") or (name == "exception" and not node.args):
+            return True                       # traceback.format_exc(), sys.exc_info(), task.exception()
+    if isinstance(node, (ast.Name, ast.Attribute)) and ast.unparse(node) in tainted:
+        return True
+    return any(_reads(child, tainted) for child in ast.iter_child_nodes(node))
+
+
+def _bound(target: "ast.AST | None") -> "set[str]":
+    """The names an assignment to ``target`` writes: ``self.last`` is one, ``self`` is not."""
+    if isinstance(target, (ast.Name, ast.Attribute)):
+        return {ast.unparse(target)}
+    if isinstance(target, (ast.Tuple, ast.List)):
+        return set().union(*(_bound(t) for t in target.elts))
+    return _bound(getattr(target, "value", None)) if target is not None else set()
+
+
+def _tainted(scope: "list[ast.AST]") -> "set[str]":
+    """The names of ``scope`` that hold an exception, or something made out of one."""
+    nodes = [node for top in scope for node in ast.walk(top)]
+    found = {n.name for n in nodes if isinstance(n, ast.ExceptHandler) and n.name}
+    for node in nodes:
+        if isinstance(node, _Function):
+            for arg in [*node.args.posonlyargs, *node.args.args, *node.args.kwonlyargs]:
+                said = ast.unparse(arg.annotation) if arg.annotation else ""
+                if arg.arg in _EXCEPTION_PARAMETERS or "Exception" in said or "Error" in said:
+                    found.add(arg.arg)
+    while True:                               # an assignment carries it on, so read until it settles
+        before = len(found)
+        for node in nodes:
+            if isinstance(node, _Binding):
+                value = getattr(node, "iter", None) or getattr(node, "value", None)
+                if value is not None and _reads(value, found):
+                    targets = getattr(node, "targets", None) or [getattr(node, "target", None)]
+                    found |= set().union(*(_bound(t) for t in targets))
+        if len(found) == before:
+            return found
+
+
+def _is_sink(node: ast.AST) -> bool:
+    """A log call, a ``print`` or a ``warnings.warn``, or the building of an error to raise."""
+    if not isinstance(node, ast.Call):
+        return False
+    name = _called(node)
+    if name == "with_traceback":
+        return False                          # the same exception, going on
+    if isinstance(node.func, ast.Attribute) and name in _LEVELS and node.args:
+        return True
+    return name == "print" or name.endswith(("Error", "Exception"))
+
+
+def _offences(source: str) -> "list[str]":
+    """``line: text`` of every sink of ``source`` that carries an exception's text."""
+    tree = ast.parse(source)
+    functions = [n for n in ast.walk(tree) if isinstance(n, _Function)]
+    outside = [n for n in tree.body if not isinstance(n, (*_Function, ast.ClassDef))]
+    out: "dict[int, str]" = {}
+    for scope in [*([f] for f in functions), outside]:
+        names = _tainted(scope)
+        nodes = [node for top in scope for node in ast.walk(top)]
+        raised = {id(n.exc) for n in nodes if isinstance(n, ast.Raise)}
+        for node in nodes:
+            if not (_is_sink(node) or (id(node) in raised and isinstance(node, ast.Call)
+                                       and _called(node) != "with_traceback")):
+                continue
+            assert isinstance(node, ast.Call)
+            traced = _called(node) == "exception" or any(
+                k.arg in ("exc_info", "stack_info")
+                and not (isinstance(k.value, ast.Constant) and not k.value.value)
+                for k in node.keywords)
+            if traced or any(_reads(a, names) for a in [*node.args, *node.keywords]):
+                out[node.lineno] = f"{node.lineno}: {' '.join(ast.unparse(node).split())}"
+    return [out[line] for line in sorted(out)]
+
+
+def _modules() -> "list[Path]":
+    return sorted(PKG.rglob("*.py"))
+
+
+def test_no_module_writes_an_exceptions_text():
+    """No allow-list: a line that would need one is a line to write differently. ``SendResult`` is
+    neither a line nor a raise: its ``error`` is the caller's, and `LOGGING.md` says what it holds."""
+    found = [f"{path.relative_to(PKG)}:{line}" for path in _modules()
+             for line in _offences(path.read_text(encoding="utf-8"))]
+    assert found == [], "name the exception's class (type(exc).__name__), never its text"
+
+
+def test_the_reader_reads_the_package():
+    """Control: a reader that found no module, or no log call, would pass over anything."""
+    nodes = [n for path in _modules() for n in ast.walk(ast.parse(path.read_text(encoding="utf-8")))]
+    assert sum(_is_sink(n) for n in nodes) >= 14
+    assert sum(isinstance(n, ast.ExceptHandler) and bool(n.name) for n in nodes) >= 4
+
+
+@pytest.mark.parametrize("line", [
+    'log.warning("event=x error=%s", exc)',
+    'log.warning("event=x error=%s", str(exc))',
+    'log.warning("event=x error=%r", exc.args)',
+    'log.warning(f"event=x error={exc}")',
+    'log.warning("event=x error=" + repr(exc))',
+    'log.warning("event=x", extra={"error": exc})',
+    'log.warning("event=x", exc_info=True)',
+    'log.exception("event=x")',
+    'self._log.error("event=x body=%s", exc.response.text)',
+    'text = str(exc)[:80]; log.info("event=x error=%s", text)',
+    'log.info("event=x error=%s", traceback.format_exc())',
+    'self.last = exc; log.info("event=x error=%s", self.last)',
+    'print(exc)',
+    'raise ValueError(f"refused: {exc}")',
+    'raise Refused("refused", exc) from exc',
+    'failure = ValueError(str(exc)); raise failure',
+])
+def test_the_reader_sees_a_planted_line(line):
+    source = "try:\n    work()\nexcept Exception as exc:\n" + textwrap.indent(
+        line.replace("; ", "\n"), "    ")
+    assert len(_offences(source)) == 1, line
+    inside = "def f(self):\n" + textwrap.indent(source, "    ")
+    assert len(_offences(inside)) == 1, line
+
+
+def test_the_reader_sees_an_exception_that_arrived_as_an_argument():
+    assert _offences("def warn(log, failure: Exception):\n    log.info('event=x %s', failure)")
+    assert _offences("def warn(log, exc):\n    log.info('event=x %s', exc)")
+
+
+@pytest.mark.parametrize("line", [
+    'log.warning("event=x error=%s", type(exc).__name__)',
+    'log.warning("event=x error=%s", type(exc.__cause__ or exc).__name__)',
+    'result = SendResult(sent=False, error=str(exc))',
+    'log.warning("event=x left=%s", isinstance(exc, OSError))',
+    'log.warning("event=x key=%s", key)',
+    'raise Refused(type(exc).__name__) from exc',
+    'raise exc.with_traceback(None)',
+    'self.last = exc; raise Refused(f"after {self.tries} tries")',
+    'raise',
+])
+def test_the_reader_leaves_a_clean_line_alone(line):
+    """The other control: a reader that refused everything would prove nothing either."""
+    body = textwrap.indent(line.replace("; ", "\n"), "    ")
+    assert _offences(f"try:\n    work()\nexcept Exception as exc:\n{body}") == []
+
+
+async def test_a_failed_connect_is_named_by_the_class_of_the_sockets_error(monkeypatch, caplog):
+    """The real ``_SMTP`` over a socket that refuses, with an address in the error's text."""
+    def refuse(address, timeout, source_address):
+        raise ConnectionRefusedError(111, f"refused for {SENTINEL}")
+
+    monkeypatch.setattr(smtp, "_SMTP", _REAL_SMTP)
+    monkeypatch.setattr(smtp.socket, "create_connection", refuse)
+    monkeypatch.setattr(smtp.socket, "getfqdn", lambda name="": "sender.example")   # no DNS here
+    with caplog.at_level(logging.DEBUG, logger="cogno_herald.smtp"):
+        assert not (await send_plain_email(CONFIG, [SENTINEL], "S", "body"))["sent"]
+    assert [r.getMessage() for r in caplog.records] == [
+        "stage=email event=smtp_ipv4_connect_failed error=ConnectionRefusedError",
+        "stage=email event=send_failed kind=plain error=_ConnectFailed"]
+    assert _leaks(caplog.records) == []
+
+
+async def test_a_failed_connect_never_prints_what_its_error_says(monkeypatch, caplog):
+    """Whatever the connect's error was built with, the line has its class."""
+    class Speaks(FakeSMTP):
+        def connect(self, host, port):
+            if self.source_address is not None:
+                raise smtp._ConnectFailed(f"no route to {SENTINEL}")
+            return super().connect(host, port)
+
+    monkeypatch.setattr(smtp, "_SMTP", Speaks)
+    with caplog.at_level(logging.DEBUG, logger="cogno_herald.smtp"):
+        assert (await send_plain_email(CONFIG, [SENTINEL], "S", "body"))["sent"]
+    (line,) = _line(caplog.records, ("cogno_herald.smtp", "_open", "smtp_ipv4_connect_failed"))
+    assert line.getMessage().endswith("error=_ConnectFailed")
+    assert _leaks(caplog.records) == []

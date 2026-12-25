@@ -269,7 +269,9 @@ def _open(host: str, port: int) -> smtplib.SMTP:
     try:
         server = _dial(host, port, connect_timeout=_CONNECT_IPV4_S, source_address=("0.0.0.0", 0))
     except _ConnectFailed as exc:   # the TCP connect failed — nothing sent, no greeting read
-        logger.info("stage=email event=smtp_ipv4_connect_failed error=%s", exc)
+        # The class of the socket's own error, which `_get_socket` chained; never a text.
+        logger.info("stage=email event=smtp_ipv4_connect_failed error=%s",
+                    type(exc.__cause__ or exc).__name__)
         server = _dial(host, port, connect_timeout=_CONNECT_FALLBACK_S)
     if server.sock is None:
         raise smtplib.SMTPServerDisconnected("no socket after connect")

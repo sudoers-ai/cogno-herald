@@ -31,11 +31,24 @@ Senders **never raise** — they return `SendResult` (`{"sent": bool, ...}`). A
 transport failure is a `WARNING` + `{"sent": False, "error": ..., "error_class": ...}`,
 so your scheduler decides whether to retry.
 
+`sent` is the server's own answer to the message, so three things can come back:
+
+| What happened | `sent` | `error_class` | Send it again? |
+| --- | --- | --- | --- |
+| the server accepted the message, however the session ended afterwards | `True` | absent | no: it is sent |
+| the server refused it, or the connection failed before the message was handed over | `False` | the class and the code (next table) | nothing was delivered: safe |
+| the connection was lost, or timed out, after the server asked for the message and before its answer was read | `False` | `outcome_unknown` | **never blindly**: it may have been delivered |
+
+On `outcome_unknown`, ask a person, or resend only what is harmless to receive twice. When
+the server refuses some recipients and accepts the others, `sent` is `True` and `recipients`
+holds the accepted ones: compare it with the list you gave. An address given twice is
+written to, and listed, once.
+
 A failed result says why in two fields, and only one of them may leave your code:
 
 | Field | What it holds | Log it, show it, give it to a model? |
 | --- | --- | --- |
-| `error_class` | the exception's class name, and the code of the SMTP reply when there is one: `SMTPAuthenticationError code=535`, `ConnectionRefusedError`, `no_valid_recipients` | yes |
+| `error_class` | the exception's class name, and the code of the SMTP reply when there is one: `SMTPAuthenticationError code=535`, `ConnectionRefusedError`; or one of two words, `no_valid_recipients` and `outcome_unknown` | yes |
 | `error` | the exception's text, part of which the SERVER wrote | **never** |
 
 **`error` can carry the user name and the password of your SMTP account.** A server

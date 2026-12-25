@@ -42,7 +42,11 @@ the package and refuses one that carries a caught exception's text, whatever tha
 ## What gets logged
 - `cogno_herald.smtp` — INFO `event=sent`; WARNING `event=send_failed`. Both carry
   `kind=plain|html|ics`. `event=sent` logs the recipient COUNT. `event=send_failed` logs the
-  exception's class name (`error=SMTPRecipientsRefused`), from all three senders.
+  exception's class name (`error=SMTPRecipientsRefused`), from all three senders;
+  `error=_OutcomeUnknown` is a message whose answer from the server was never read. The count
+  of `event=sent` is of the recipients the server accepted.
+  INFO `event=smtp_close_failed` when the session could not be ended cleanly, with the
+  exception's class name only. It never changes the outcome, which the next line says.
   WARNING `event=tls_verification_disabled` (with the SMTP `host`, the operator's own
   configuration) on every STARTTLS send with `tls_verify` false and no `tls_ca_file`.
   INFO `event=smtp_ipv4_connect_failed` when the IPv4-first TCP connect fails and the send falls

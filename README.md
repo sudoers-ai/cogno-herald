@@ -28,7 +28,9 @@ A self-contained communication utility, decoupled from any proprietary infra:
   **`EmailSender`** — mirroring the `cogno-homeo` in-memory-default pattern.
 - **No surprises.** Senders return `SendResult`; nothing raises on a bad recipient
   or a dead SMTP host. A failed one says why in `error_class`, which is safe to log;
-  `error` can carry your SMTP password and is not.
+  `error` can carry your SMTP password and is not. A message the server accepted is
+  `sent`, however the session ended, and one whose answer never came says
+  `outcome_unknown`: never resend that one blindly.
 
 ```python
 from cogno_herald import OtpService, InMemoryOTPStore, make_smtp_sender, \

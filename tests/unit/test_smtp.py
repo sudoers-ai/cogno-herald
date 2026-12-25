@@ -98,6 +98,12 @@ async def test_send_filters_empty_recipients():
                       "error_class": "no_valid_recipients"}
 
 
+async def test_a_calendar_with_nobody_to_send_it_to_is_not_sent():
+    result = await send_email_with_ics(CONFIG, ["", "   ", None], "Hi", "body", "BEGIN:VCALENDAR\r\n")
+    assert result == {"sent": False, "error": "no_valid_recipients",
+                      "error_class": "no_valid_recipients"}
+
+
 async def test_send_with_ics_attaches_calendar_payload():
     ics = "BEGIN:VCALENDAR\r\nMETHOD:CANCEL\r\nEND:VCALENDAR\r\n"
     result = await send_email_with_ics(CONFIG, ["a@x.com"], "Bye", "body", ics)

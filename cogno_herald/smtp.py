@@ -14,6 +14,11 @@ No log line carries an address. ``event=sent`` logs the recipient COUNT, and eve
 quote the recipients (``SMTPRecipientsRefused`` is a dict of them). The message still reaches the
 caller, in ``SendResult["error"]``, which must not be logged either: ``SendResult["error_class"]`` is
 the part of it that may be.
+
+``sent`` is the server's own answer to the message, and nothing that happens afterwards changes it:
+an accepted message is sent, whatever becomes of the closing ``QUIT``. A connection lost after the
+message was handed over and before that answer leaves nobody knowing: ``error_class`` is then
+``outcome_unknown``, and a caller that resends on it may deliver the same e-mail twice.
 """
 
 from __future__ import annotations
@@ -30,7 +35,7 @@ from email.message import Message
 from email.mime.base import MIMEBase
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
-from typing import List, Optional
+from typing import Any, List, Optional
 
 from cogno_herald.types import SendResult, SmtpConfig
 
@@ -82,7 +87,10 @@ def _clean_recipients(to_list: List[str]) -> List[str]:
 
 def _error_class(exc: BaseException) -> str:
     """What may be said anywhere of a failed send: the exception's class name, then the SMTP reply's
-    code when it has one. A failed connect is named by the socket's own error. Never a text."""
+    code when it has one. A failed connect is named by the socket's own error, and a message whose
+    answer never came by the word ``outcome_unknown``. Never a text."""
+    if isinstance(exc, _OutcomeUnknown):
+        return "outcome_unknown"
     if isinstance(exc, _ConnectFailed):
         exc = exc.__cause__ or exc
     name, code = type(exc).__name__, getattr(exc, "smtp_code", None)
@@ -224,6 +232,10 @@ class _ConnectFailed(OSError):
     """The TCP connect itself failed — nothing was sent and no greeting was read."""
 
 
+class _OutcomeUnknown(smtplib.SMTPException):
+    """The message was handed over and the server's answer to it was never read, or was no answer."""
+
+
 class _SMTP(smtplib.SMTP):
     """``smtplib.SMTP`` whose TCP CONNECT has its own short cap; the greeting and the session keep
     the session timeout (RFC 5321 §4.5.3.2.1 lets a server delay its 220 by up to five minutes).
@@ -231,9 +243,12 @@ class _SMTP(smtplib.SMTP):
     Capping the whole connect at a few seconds would retry a relay that greets slowly (a tarpit /
     greet-pause, or a tenant's own SMTP), so the short cap is on ``create_connection`` alone; the
     socket is then widened to the session timeout before the greeting is read.
+
+    It also tells a message that was REFUSED from one whose answer never came (see :meth:`data`).
     """
 
     connect_timeout: float = _CONNECT_FALLBACK_S
+    _message_unanswered: bool = False   # the last reply was the 354 that asks for the message
     _host: str   # set by SMTP.__init__ from its host argument; STARTTLS verifies the cert against it
 
     def _get_socket(self, host: str, port: int, timeout: float) -> socket.socket:
@@ -243,6 +258,32 @@ class _SMTP(smtplib.SMTP):
             raise _ConnectFailed(type(exc).__name__) from exc
         sock.settimeout(timeout)   # the greeting and the whole session keep _SESSION_TIMEOUT_S
         return sock
+
+    def getreply(self) -> "tuple[int, bytes]":
+        code, text = super().getreply()
+        self._message_unanswered = code == 354
+        return code, text
+
+    def data(self, msg: Any) -> "tuple[int, bytes]":
+        """DATA, and what the server did with the message, by the first digit of its answer (RFC 5321
+        §4.2.1): 2yz took it, 4yz and 5yz did not.
+
+        ``smtplib`` reports a connection lost between the 354 and that answer exactly as it reports one
+        lost before the message was handed over. Only the second is safe to try again, so the first
+        raises ``_OutcomeUnknown``; so does an answer that is none of the three. A 2yz other than 250
+        is returned as 250, the only one ``sendmail`` takes for an acceptance.
+        """
+        try:
+            code, text = super().data(msg)
+        except Exception as exc:
+            if self._message_unanswered:
+                raise _OutcomeUnknown("no answer to the message") from exc
+            raise
+        if 200 <= code <= 299:
+            return 250, text
+        if not 400 <= code <= 599:
+            raise _OutcomeUnknown("no answer to the message")
+        return code, text
 
 
 def _dial(host: str, port: int, *, connect_timeout: float,
@@ -307,6 +348,15 @@ def _connect(smtp_config: SmtpConfig) -> smtplib.SMTP:
     return server
 
 
+def _close(server: smtplib.SMTP) -> None:
+    """End the session. The outcome of the send is already settled, so no failure here changes it: a
+    relay that drops the connection, or never answers the QUIT, has taken the message all the same."""
+    try:
+        server.quit()
+    except Exception as exc:  # noqa: BLE001 — a message already accepted would be sent again
+        logger.info("stage=email event=smtp_close_failed error=%s", type(exc).__name__)
+
+
 def _wire_bytes(msg: Message) -> bytes:
     """The message as SMTP carries it: every line ended by CRLF.
 
@@ -334,7 +384,10 @@ def _send_smtp(
 
     ``body_html`` (only without ``ics_content``) makes the message ``multipart/alternative``:
     the text part exactly as the plain message carries it, then the HTML part. All three kinds
-    go out through :func:`_wire_bytes`."""
+    go out through :func:`_wire_bytes`.
+
+    Returning means that the server took the message. ``recipients`` names the ones it took it FOR:
+    it may refuse some of them and accept the message for the others."""
     from_email, from_header = _from_header(smtp_config)
 
     kind = "plain"
@@ -362,9 +415,10 @@ def _send_smtp(
 
     server = _connect(smtp_config)
     try:
-        server.sendmail(from_email, recipients, _wire_bytes(msg))
+        refused = server.sendmail(from_email, recipients, _wire_bytes(msg)) or {}
     finally:
-        server.quit()
+        _close(server)
 
-    logger.info("stage=email event=sent recipients=%d kind=%s", len(recipients), kind)
-    return SendResult(sent=True, recipients=recipients)
+    taken = [address for address in recipients if address not in refused]
+    logger.info("stage=email event=sent recipients=%d kind=%s", len(taken), kind)
+    return SendResult(sent=True, recipients=taken)

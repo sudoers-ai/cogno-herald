@@ -2,6 +2,22 @@
 
 ## Unreleased
 
+### Fixed
+
+- **An e-mail that the server accepted is `sent`, however the session ends.** When the closing `QUIT`
+  failed, an accepted message came back as `sent=False`, and a caller that retried sent it twice. A
+  failure to close now changes no outcome: it is noted by `event=smtp_close_failed`, with the
+  exception's class only. It no longer hides why a send failed either: a server that answers 421 and
+  hangs up is `SMTPDataError code=421`, where `error_class` used to say `SMTPServerDisconnected`.
+- **`SendResult["error_class"]` has a word for a send whose outcome nobody knows: `outcome_unknown`.**
+  The connection was lost, or timed out, after the server asked for the message and before its answer
+  was read. **Do not resend blindly on it: the message may have been delivered.** It used to read
+  like a connection lost before the message was handed over (`SMTPServerDisconnected`), which is safe
+  to try again.
+- Any 2yz answer to the message is an acceptance (RFC 5321 §4.2.1). Only 250 was.
+- `SendResult["recipients"]`, and the count of `event=sent`, no longer include a recipient that the
+  server refused while it accepted the message for others.
+
 ### Security
 
 - **A line names a caught exception by reading its class, never by printing the exception.**

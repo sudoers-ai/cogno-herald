@@ -210,6 +210,15 @@ async def _smtp_ipv4_connect_failed(monkeypatch):
     assert (await send_plain_email(CONFIG, [SENTINEL], "S", "body"))["sent"]
 
 
+async def _smtp_close_failed(monkeypatch):
+    class Drops(FakeSMTP):
+        def quit(self):
+            raise smtplib.SMTPServerDisconnected(f"closed on {SENTINEL}")
+
+    monkeypatch.setattr(smtp, "_SMTP", Drops)
+    assert (await send_plain_email(CONFIG, [SENTINEL], "S", "body"))["sent"]
+
+
 # (driver, the line it must produce: logger, function, event)
 DRIVERS: dict[str, tuple[Callable[..., Awaitable[None]], tuple[str, str, str]]] = {
     "otp_insecure_store": (_otp_insecure_store, ("cogno_herald.otp", "__init__", "insecure_store")),
@@ -232,6 +241,7 @@ DRIVERS: dict[str, tuple[Callable[..., Awaitable[None]], tuple[str, str, str]]] 
                             ("cogno_herald.smtp", "_tls_context", "tls_verification_disabled")),
     "smtp_ipv4_connect_failed": (_smtp_ipv4_connect_failed,
                                  ("cogno_herald.smtp", "_open", "smtp_ipv4_connect_failed")),
+    "smtp_close_failed": (_smtp_close_failed, ("cogno_herald.smtp", "_close", "smtp_close_failed")),
 }
 
 
@@ -795,6 +805,10 @@ async def test_a_server_that_echoes_the_login_reaches_error_and_nothing_else(sen
     (smtplib.SMTPDataError(554, SENTINEL.encode()), "SMTPDataError code=554"),
     (smtplib.SMTPConnectError(-1, SENTINEL), "SMTPConnectError"),       # not a reply: no code to say
     (smtplib.SMTPDataError(SENTINEL, SENTINEL), "SMTPDataError"),       # type: ignore[arg-type]
+    (smtplib.SMTPDataError(99, SENTINEL), "SMTPDataError"),
+    (smtplib.SMTPDataError(100, SENTINEL), "SMTPDataError code=100"),
+    (smtplib.SMTPDataError(599, SENTINEL), "SMTPDataError code=599"),
+    (smtplib.SMTPDataError(600, SENTINEL), "SMTPDataError"),
     (TimeoutError(SENTINEL), "TimeoutError"),
 ])
 async def test_error_class_is_the_class_and_the_code_and_never_a_text(failure, said, monkeypatch):

@@ -131,7 +131,8 @@ async def test_a_blank_html_is_logged_as_plain(caplog):
 
 async def test_no_valid_recipients_sends_nothing():
     result = await _send_html()(CONFIG, ["", "  ", None], "S", TEXT, HTML)
-    assert result == {"sent": False, "error": "no_valid_recipients"}
+    assert result == {"sent": False, "error": "no_valid_recipients",
+                      "error_class": "no_valid_recipients"}
     assert FakeSMTP.sent == []
 
 

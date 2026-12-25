@@ -29,13 +29,15 @@ of them). The domain of an address is not logged either, and neither is a digest
 digest of an address is still pseudonymous personal data.
 
 The caller knows whom it sent to or verified for, and correlates in its own log context. The
-exception's message still reaches it, in `SendResult["error"]`. What the caller logs from there is
-the caller's.
+exception's message still reaches it, in `SendResult["error"]`, and must not be logged from there
+either: it can quote a recipient, and the user name and password that a server echoes back.
+`SendResult["error_class"]` has what may be logged: the class name and the SMTP code.
 
 `tests/unit/test_no_address_in_logs.py` holds it. It drives every log call of the package with a
 sentinel address, at DEBUG, and the sentinel must appear in no record: not in the rendered
 message, not in the arguments, not in an exception. The calls are read from the source, so a new
-line fails until a sentinel case drives it.
+line fails until a sentinel case drives it. The same file reads every log call and every `raise` of
+the package and refuses one that carries a caught exception's text, whatever that text holds.
 
 ## What gets logged
 - `cogno_herald.smtp` — INFO `event=sent`; WARNING `event=send_failed`. Both carry

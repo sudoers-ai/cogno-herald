@@ -25,8 +25,16 @@ class SmtpConfig(TypedDict, total=False):
 
 
 class SendResult(TypedDict, total=False):
-    """Result of a send attempt. ``sent`` is always present."""
+    """Result of a send attempt. ``sent`` is always present; a failed one has both of the last two.
+
+    ``error`` is the exception's text, and the SERVER writes part of it: it can quote a recipient, and
+    a server that echoes the login it refused puts the user name and the password in it (in base64,
+    which is not a protection). Never log it, show it or hand it to a model.
+
+    ``error_class`` says what went wrong and is safe in all three places: the exception's class name,
+    and the reply's code when an SMTP reply is what failed (``SMTPAuthenticationError code=535``)."""
 
     sent: bool
     recipients: List[str]
     error: str
+    error_class: str

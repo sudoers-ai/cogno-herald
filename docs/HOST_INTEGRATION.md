@@ -28,8 +28,20 @@ content. A malformed appointment id or address fails loudly instead of forging a
 calendar entry; well-formed invites are unaffected.
 
 Senders **never raise** — they return `SendResult` (`{"sent": bool, ...}`). A
-transport failure is a `WARNING` + `{"sent": False, "error": ...}`, so your
-scheduler decides whether to retry.
+transport failure is a `WARNING` + `{"sent": False, "error": ..., "error_class": ...}`,
+so your scheduler decides whether to retry.
+
+A failed result says why in two fields, and only one of them may leave your code:
+
+| Field | What it holds | Log it, show it, give it to a model? |
+| --- | --- | --- |
+| `error_class` | the exception's class name, and the code of the SMTP reply when there is one: `SMTPAuthenticationError code=535`, `ConnectionRefusedError`, `no_valid_recipients` | yes |
+| `error` | the exception's text, part of which the SERVER wrote | **never** |
+
+**`error` can carry the user name and the password of your SMTP account.** A server
+that echoes the login it refuses puts them in its reply (in base64, which anyone can
+decode), and the reply is in that text. It can also quote the recipients. It is kept
+for code that already reads it; branch on `error_class` instead.
 
 On the wire every line ends in CRLF (RFC 5321 §2.3.8), and every body part is
 base64, so no line passes 76 columns. What you can rely on is the CONTENT: each
@@ -94,5 +106,6 @@ handler and sets `logging.getLogger("cogno_herald").setLevel(...)`. Keep
 
 No line names an address or quotes an exception's text, so a line does not say WHOSE code was
 sent or which recipient was refused. Correlate in your own log context (you know whom you called
-`send`/`verify` for), and treat `SendResult["error"]` as text that can quote the recipients
-before you log it.
+`send`/`verify` for). When you log or report a failed send, use `SendResult["error_class"]`. Never
+log `SendResult["error"]` or show it to a model: a server can echo your SMTP user name and password
+into it (section 1).

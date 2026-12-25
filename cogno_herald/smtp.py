@@ -12,7 +12,8 @@ convention: ``key=value`` lazy messages, no handlers configured here.
 No log line carries an address. ``event=sent`` logs the recipient COUNT, and every
 ``event=send_failed`` logs the exception's CLASS, never its message: an SMTP exception's text can
 quote the recipients (``SMTPRecipientsRefused`` is a dict of them). The message still reaches the
-caller, in ``SendResult["error"]``.
+caller, in ``SendResult["error"]``, which must not be logged either: ``SendResult["error_class"]`` is
+the part of it that may be.
 """
 
 from __future__ import annotations
@@ -79,6 +80,15 @@ def _clean_recipients(to_list: List[str]) -> List[str]:
     return [e.strip() for e in to_list if e and e.strip()]
 
 
+def _error_class(exc: BaseException) -> str:
+    """What may be said anywhere of a failed send: the exception's class name, then the SMTP reply's
+    code when it has one. A failed connect is named by the socket's own error. Never a text."""
+    if isinstance(exc, _ConnectFailed):
+        exc = exc.__cause__ or exc
+    name, code = type(exc).__name__, getattr(exc, "smtp_code", None)
+    return f"{name} code={code}" if type(code) is int and 100 <= code <= 599 else name
+
+
 async def send_plain_email(
     smtp_config: SmtpConfig,
     to_list: List[str],
@@ -90,14 +100,15 @@ async def send_plain_email(
     The failure line names the exception's CLASS, never its text (see the module docstring)."""
     recipients = _clean_recipients(to_list)
     if not recipients:
-        return SendResult(sent=False, error="no_valid_recipients")
+        return SendResult(sent=False, error="no_valid_recipients",
+                          error_class="no_valid_recipients")
     try:
         return await asyncio.to_thread(
             _send_smtp, smtp_config, recipients, subject, body_text, None, "invite.ics"
         )
     except Exception as exc:  # noqa: BLE001 — contract: senders never raise
         logger.warning("stage=email event=send_failed kind=plain error=%s", type(exc).__name__)
-        return SendResult(sent=False, error=str(exc))
+        return SendResult(sent=False, error=str(exc), error_class=_error_class(exc))
 
 
 async def send_html_email(
@@ -130,7 +141,8 @@ async def send_html_email(
     """
     recipients = _clean_recipients(to_list)
     if not recipients:
-        return SendResult(sent=False, error="no_valid_recipients")
+        return SendResult(sent=False, error="no_valid_recipients",
+                          error_class="no_valid_recipients")
     html = body_html if isinstance(body_html, str) and body_html.strip() else None
     try:
         return await asyncio.to_thread(
@@ -139,7 +151,7 @@ async def send_html_email(
     except Exception as exc:  # noqa: BLE001 — contract: senders never raise
         logger.warning("stage=email event=send_failed kind=%s error=%s",
                        "plain" if html is None else "html", type(exc).__name__)
-        return SendResult(sent=False, error=str(exc))
+        return SendResult(sent=False, error=str(exc), error_class=_error_class(exc))
 
 
 async def send_email_with_ics(
@@ -155,14 +167,15 @@ async def send_email_with_ics(
     The failure line names the exception's CLASS, never its text (see the module docstring)."""
     recipients = _clean_recipients(to_list)
     if not recipients:
-        return SendResult(sent=False, error="no_valid_recipients")
+        return SendResult(sent=False, error="no_valid_recipients",
+                          error_class="no_valid_recipients")
     try:
         return await asyncio.to_thread(
             _send_smtp, smtp_config, recipients, subject, body_text, ics_content, ics_filename
         )
     except Exception as exc:  # noqa: BLE001 — contract: senders never raise
         logger.warning("stage=email event=send_failed kind=ics error=%s", type(exc).__name__)
-        return SendResult(sent=False, error=str(exc))
+        return SendResult(sent=False, error=str(exc), error_class=_error_class(exc))
 
 
 def _from_header(smtp_config: SmtpConfig) -> tuple[str, str]:
@@ -269,7 +282,9 @@ def _open(host: str, port: int) -> smtplib.SMTP:
     try:
         server = _dial(host, port, connect_timeout=_CONNECT_IPV4_S, source_address=("0.0.0.0", 0))
     except _ConnectFailed as exc:   # the TCP connect failed — nothing sent, no greeting read
-        logger.info("stage=email event=smtp_ipv4_connect_failed error=%s", exc)
+        # The class of the socket's own error, which `_get_socket` chained; never a text.
+        logger.info("stage=email event=smtp_ipv4_connect_failed error=%s",
+                    type(exc.__cause__ or exc).__name__)
         server = _dial(host, port, connect_timeout=_CONNECT_FALLBACK_S)
     if server.sock is None:
         raise smtplib.SMTPServerDisconnected("no socket after connect")

@@ -9,7 +9,8 @@ run's CA (``tls_ca_file``) AND verifies the hostname, so the send succeeds only 
 ``_host`` to the connected host.
 
 The test TLS material is generated per run with ``trustme``; no key is committed. The server uses
-stdlib ``ssl`` and the already-present ``aiosmtpd``; ``trustme`` is a dev-only dependency.
+stdlib ``ssl`` and the already-present ``aiosmtpd``; ``trustme`` is a dev-only dependency, and
+without it this file is skipped by name instead of breaking the collection of the others.
 """
 
 import email
@@ -17,10 +18,12 @@ import socket
 import ssl
 
 import pytest
-import trustme
 from aiosmtpd.controller import Controller
 
 from cogno_herald import send_email_with_ics, send_plain_email
+
+trustme = pytest.importorskip(
+    "trustme", reason="trustme is not installed: it makes this run's TLS certificate ([dev] extra)")
 
 
 class _CapturingHandler:

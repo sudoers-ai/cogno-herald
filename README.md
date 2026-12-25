@@ -27,7 +27,8 @@ A self-contained communication utility, decoupled from any proprietary infra:
   plug Redis in a multi-worker host), and delivery rides in an injectable
   **`EmailSender`** — mirroring the `cogno-homeo` in-memory-default pattern.
 - **No surprises.** Senders return `SendResult`; nothing raises on a bad recipient
-  or a dead SMTP host.
+  or a dead SMTP host. A failed one says why in `error_class`, which is safe to log;
+  `error` can carry your SMTP password and is not.
 
 ```python
 from cogno_herald import OtpService, InMemoryOTPStore, make_smtp_sender, \
